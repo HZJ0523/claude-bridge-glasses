@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { FakeCli, type FakeRow } from "./helpers/fake-cli.ts";
-import { BgSession, putInBackground, selfCheck, type BgDeps } from "../src/claude/bg-session.ts";
+import { BgSession, putInBackground, queryStatus, selfCheck, type BgDeps } from "../src/claude/bg-session.ts";
 import type { Runner } from "../src/claude/cli.ts";
 import {
   ANSWER_PREFIX, RESUME_PROMPT_LABEL, SessionError, TAKEN_MESSAGE, WAITING_FALLBACK_QUESTION, WAKE_DEAD_MESSAGE,
@@ -16,7 +16,7 @@ import { sleep, waitFor } from "./helpers/wait.ts";
 const ID = "500cdf9a-7461-41ae-aeb4-73d79b3cc2a5";
 const SID = "500cdf9a";
 const row = (o: Partial<FakeRow> = {}): FakeRow => ({ id: SID, sessionId: ID, cwd: "C:\\tmp", kind: "background", name: null, status: null, state: null, listed: false, ...o });
-const fast = (cli: FakeCli, home: string, cwd = "C:\\tmp"): BgDeps => ({ run: cli.run, cwd, home, waitPollMs: 10, pollIdleMs: 20, pollBusyMs: 20, tailIntervalMs: 10, settleMs: 60, endGraceMs: 60 });
+const fast = (cli: FakeCli, home: string, cwd = "C:\\tmp"): BgDeps => ({ run: cli.run, cwd, home, waitPollMs: 10, pollIdleMs: 20, pollBusyMs: 20, tailIntervalMs: 10, settleMs: 60, endGraceMs: 60, emptyStatusWaitMs: 30 });
 const argsOf = (cli: FakeCli) => cli.calls.map((c) => c.args);
 
 // 每个测试自己的临时主目录，结束时整个删掉
@@ -61,14 +61,32 @@ const wakeRefused = (cli: FakeCli, sentence: string): Runner => async (args, cwd
   return args[0] === "--bg" ? { ...result, code: 1, stdout: "", stderr: `${sentence}\n` } : result;
 };
 
-test("bg-session: putInBackground clears a stale registry entry before waking", async (t) => {
-  const home = await mkdtemp(path.join(tmpdir(), "cb-bg-"));
-  t.after(() => rm(home, { recursive: true, force: true }));
-  const cli = new FakeCli(home);
-  cli.rows = [row({ listed: true, status: "", state: "blocked", savedOptions: ["--model"] })];
-  const info = await putInBackground(fast(cli, home), ID);
+// 2026-12-25 实测（CLI 2.1.358）：接口出错停下的对话保持 blocked，后台服务重启之后这一行还在、却没有 worker（没有 status 键）；
+// claude stop 对它每次都失败（退出码 1），不带指令直接 --bg --resume 就能唤醒它
+test("bg-session: putInBackground wakes a worker-less registry row directly", async (t) => {
+  const h = await home(t);
+  const cli = new FakeCli(h);
+  cli.rows = [row({ listed: true, status: null, state: "blocked", savedOptions: ["--model"] })];
+  const info = await putInBackground(fast(cli, h), ID);
   assert.deepEqual(info, { shortId: SID, savedOptions: ["--model"] });
-  assert.deepEqual(argsOf(cli), [["agents", "--json"], ["stop", SID], ["agents", "--json"], ["agents", "--json"], ["--bg", "--resume", ID], ["agents", "--json"]]);
+  assert.equal(argsOf(cli).some((a) => a[0] === "stop"), false);
+  assert.deepEqual(argsOf(cli), [["agents", "--json"], ["--bg", "--resume", ID], ["agents", "--json"]]);
+});
+
+test("bg-session: putInBackground still stops a row whose status word it does not recognise", async (t) => {
+  const h = await home(t);
+  const cli = new FakeCli(h);
+  cli.rows = [row({ listed: true, status: "paused" })];
+  assert.deepEqual(await putInBackground(fast(cli, h), ID), { shortId: SID, savedOptions: [] });
+  assert.deepEqual(argsOf(cli), [["agents", "--json"], ["stop", SID], ["agents", "--json"], ["agents", "--json"], ["--bg", "--resume", ID], ["agents", "--json"]]);   // 先停掉、等它从列表里消失，才唤醒
+});
+
+test("bg-session: putInBackground on a row whose worker is only starting removes the copy the wake makes", async (t) => {
+  const h = await home(t);
+  const cli = new FakeCli(h);
+  cli.rows = [row({ listed: true, status: "" })];                // status 键在、值还空：worker 正在起来；没有先停它，唤醒就复制了一份
+  await assert.rejects(putInBackground(fast(cli, h), ID), (e: unknown) => e instanceof SessionError && e.code === "session_unavailable" && e.message.includes("/exit"));
+  assert.deepEqual(argsOf(cli), [["agents", "--json"], ["--bg", "--resume", ID], ["stop", "c0ffee01"], ["rm", "c0ffee01"]]);   // 副本停掉、移除；对 SID 没有执行过 stop
 });
 
 test("bg-session: putInBackground looks up a stopped conversation, leaves a healthy one alone, refuses a taken one", async (t) => {
@@ -85,6 +103,15 @@ test("bg-session: putInBackground looks up a stopped conversation, leaves a heal
   cli.rows.push(row({ id: ID, kind: "interactive", status: "busy", listed: true }));
   await assert.rejects(putInBackground(fast(cli, home), ID),
     (e: unknown) => e instanceof SessionError && e.code === "session_unavailable" && e.message.includes("/exit"));
+});
+
+test("bg-session: queryStatus tells a worker-less registry row from an unrecognised status word", async (t) => {
+  const h = await home(t);
+  const cli = new FakeCli(h);
+  cli.rows = [row({ listed: true, status: null, state: "blocked" })];
+  assert.deepEqual(await queryStatus(fast(cli, h), ID), { status: "unknown", shortId: SID, noWorker: true });   // 等满 emptyStatusWaitMs 才回答
+  cli.rows = [row({ listed: true, status: "paused" })];
+  assert.deepEqual(await queryStatus(fast(cli, h), ID), { status: "unknown", shortId: SID, noWorker: false });
 });
 
 test("bg-session: putInBackground names the untrusted directory from the refusal sentence, whatever the exit code", async (t) => {
@@ -190,6 +217,38 @@ test("bg-session: send follows the six steps and emits session then turn_start",
   assert.equal(args.some((a) => a[0] === "stop"), false);
   assert.equal(args.slice(0, wake).every((a) => same(a, ["agents", "--json"])), true);
   assert.deepEqual(args[wake], ["--bg", "--resume", ID, withHudPrefix("再来")]);
+});
+
+test("bg-session: send wakes a worker-less registry row directly, without stop", async (t) => {
+  const h = await home(t);
+  const cli = new FakeCli(h);
+  cli.rows = [row({ listed: true, status: null, state: "blocked" })];
+  const session = new BgSession(fast(cli, h), ID);
+  t.after(() => session.close());
+  const events = collect(session);
+  await session.send("你好");
+  const args = argsOf(cli);
+  assert.equal(args.some((a) => a[0] === "stop"), false);         // claude stop 对没有 worker 的行每次都失败：不停，指令直接唤醒它
+  assert.deepEqual(args.find((a) => a[0] === "--bg"), ["--bg", "--resume", ID, withHudPrefix("你好")]);
+  assert.deepEqual(events.slice(0, 2), [{ type: "session", sessionId: ID, shortId: SID, resumed: true }, { type: "turn_start", origin: "glasses", prompt: "你好" }]);
+  await sleep(100);                                               // 替身的这一轮自己不会结束
+  assert.equal(types(events).includes("turn_end"), false);
+});
+
+test("bg-session: the fake CLI refuses stop on a worker-less blocked row and wakes it under its own id", async (t) => {
+  const h = await home(t);
+  const cli = new FakeCli(h);
+  cli.rows = [row({ listed: true, status: null, state: "blocked" })];
+  const refused = await cli.run(["stop", SID], "C:\\tmp");
+  assert.deepEqual([refused.code, refused.stdout, refused.stderr], [1, "", `couldn't confirm ${SID} was stopped — the background service may be restarting. Try again in a moment.\n`]);   // 2026-12-25 实测的那一句
+  assert.equal(cli.rows[0].listed, true);                         // 这一行原样留着
+  cli.rows = [row({ listed: true, status: null, state: "done" })];
+  const stopped = await cli.run(["stop", SID], "C:\\tmp");
+  assert.deepEqual([stopped.code, cli.rows[0].listed], [0, false]);   // done、stopped 的行：同一个命令成功
+  cli.rows = [row({ listed: true, status: null, state: "blocked" })];
+  const woken = await cli.run(["--bg", "--resume", ID], "C:\\tmp");
+  assert.deepEqual([woken.code, woken.stdout], [0, `backgrounded · ${SID}\n`]);   // 打印它自己的短 id
+  assert.deepEqual(cli.rows.map((r) => r.id), [SID]);             // 没有副本
 });
 
 test("bg-session: the first prompt of a new conversation creates it", async (t) => {

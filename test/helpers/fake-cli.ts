@@ -1,5 +1,7 @@
 // 测试用的 claude 替身：按收到的参数回答，不启动任何进程。运行列表放在 rows 里，会话记录写进 <home>/.claude/projects 下的真实文件。
 // 短 id 是 8 位十六进制（parseWakeOutput 只认这种）：副本 c0ffee01，新对话 0feeb001。测试通过改 rows、dropListings、badListings、neverLists 摆出各种局面。
+// listed 为真、status 为 null 的行是没有 worker 的登记行（2026-12-25 实测：接口出错停下的对话保持 blocked，后台服务重启之后这一行还在、没有 status 键）：
+// claude stop 对 blocked 的这种行每次都失败，唤醒它不打副本、打印它自己的短 id；status 键在（哪怕值是空串）就算有 worker。
 
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir } from "node:fs/promises";
@@ -89,6 +91,10 @@ export class FakeCli {
       const shortId = args[1];
       await sleep(this.stopLagMs);
       const row = this.rows.find((r) => r.kind === "background" && r.id === shortId);
+      // 没有 worker 的 blocked 行（后台服务不在时残留的登记）：真的 CLI 每次都这样拒绝，这一行原样留着
+      if (row !== undefined && row.status === null && row.state === "blocked") {
+        return done(1, "", `couldn't confirm ${shortId} was stopped — the background service may be restarting. Try again in a moment.\n`);
+      }
       if (row) row.listed = false;
       return done(0, `stopped · ${shortId}\n`);
     }
@@ -101,7 +107,8 @@ export class FakeCli {
     return done(64, "", `unexpected args: ${JSON.stringify(args)}\n`);
   }
 
-  // --bg --resume <完整 id> [ "<文字>" ]、--bg "<文字>"。这一行 listed 为真：claude 复制一份副本；否则唤醒它。
+  // --bg --resume <完整 id> [ "<文字>" ]、--bg "<文字>"。这一行 listed 为真而且 status 键存在（值可以还是空串）：有 worker，claude 复制一份副本；
+  // 不在列表里，或者 listed 为真却没有 status 键（没有 worker 的登记行）：直接唤醒它，打印它自己的短 id。
   private async wake(args: string[], cwd: string, done: (code: number, stdout?: string, stderr?: string) => RunResult): Promise<RunResult> {
     const resume = args[1] === "--resume";
     const sessionId = resume ? args[2] : this.newSessionId;
@@ -111,7 +118,7 @@ export class FakeCli {
       row = { id: sessionId.slice(0, 8), sessionId, cwd, kind: "background", name: null, status: null, state: null, listed: false };
       this.rows.push(row);
     }
-    if (row.listed) {
+    if (row.listed && row.status !== null) {
       this.rows.push({ ...row, id: COPY_ID, status: "busy", listed: true });
       return done(0, `backgrounded · ${COPY_ID}\n`,
         `note: session ${row.id} is already running in the background, so this started a copy as ${COPY_ID}. \`claude attach ${row.id}\` opens the original.\n`);

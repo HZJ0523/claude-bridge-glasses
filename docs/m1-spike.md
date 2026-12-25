@@ -20,7 +20,7 @@
 | 问 8 | 短 id 唯一、是不是 `sessionId` 前 8 位 | 通过：8 行 `background` 的短 id 没有重复；8 个短 id 都等于各自 `sessionId` 的前 8 位（小写十六进制）。`interactive` 行没有 `id` 字段 | 代码不依赖「前 8 位」，按 `sessionId` 找行（设计已这样写） |
 | 问 9 | 保存了 `--reply-on-resume` 的对话：打断只停止、不唤醒 | 通过：`--reply-on-resume` 不在帮助里但被接受并保存（唤醒时列出 `--reply-on-resume, --model`）；(a) 执行中只停止，2 秒时不在列表里；(b) 再发「只回复 yes」只处理这一条，没有续做数数；(c) 执行中停止后不带指令唤醒，自动把数数续完（没有新的 `user` 行）。Task 17 补测：没有保存 `--reply-on-resume` 的对话 `9f4c3aa7`，眼镜打断后重新 `claude attach`，60 秒内没有续做（0 条活动行，状态空闲） | 设计里「打断只停止、不唤醒」不用改 |
 | 问 10 | 保存的启动选项失效：`--settings` 文件没了、`claude rm` | **不符合判定**：`--settings` 文件删掉后唤醒，命令照常输出 `backgrounded · … (idle — send a prompt to start)` 和保存的选项，但会话**从未出现在运行列表里**（守护进程日志：拉起后 116 毫秒 `exit 1 before init — Error: Settings file not found`），不是 5–20 秒。`claude rm` 之后再唤醒，输出里**没有** `note: woke session` 行，保存的选项一个都不剩（`roster.json` 的 `respawnFlags` 是 `[]`），不是「只剩 `--model`」 | Task 10 的 `12000` 要改：不用等 12 秒，会话拉起后立刻就死；唤醒命令的输出不能当成功，要以运行列表为准，替代阈值待 Task 10 实测后定（空闲机器上正常唤醒 7 次都在命令返回前 128–162 毫秒登记，只有 40 MB 记录的那次在返回后 0.5 秒才登记，样本少）；「`rm` 后只剩 `--model`」的说法要改成「全部丢掉」，`rm` 对用户自己的对话要更谨慎 |
-| 问 11 | （留给 Task 17 验收） | 部分通过（Task 17 实测）：真实终端里中继启动正常，没有报错退出，列出保存的启动选项（`--effort, --permission-mode, --name, --model`），打印 `claude attach 9f4c3aa7`。带残留登记和 `--reply-on-resume`、`--settings` 的 `2f6fce6d` 是开发会话自己的对话，留给用户在会话结束后照 README 走一遍 | 验收时登记表里除了 `2f6fce6d` 已经没有别的后台对话，改用历史对话 `9f4c3aa7`；`2f6fce6d` 的那一遍仍是待办 |
+| 问 11 | （留给 Task 17 验收） | 部分通过（Task 17 实测）：真实终端里中继启动正常，没有报错退出，列出保存的启动选项（`--effort, --permission-mode, --name, --model`），打印 `claude attach 9f4c3aa7`。带残留登记和 `--reply-on-resume`、`--settings` 的 `2f6fce6d` 那一遍由用户在 2026-12-25 走，**没有通过**：中继在第一条命令 `claude stop 2f6fce6d` 就停住（2.1.358 上对这种登记行 `claude stop` 每次都失败），见文末「实测（Task 17 第 11 问，2026-12-25）」 | 验收时登记表里除了 `2f6fce6d` 已经没有别的后台对话，协作那一轮改用历史对话 `9f4c3aa7`。照第 11 问的结果改了规则：后面没有进程的登记行不先 `claude stop`，直接唤醒 |
 | 清理 | 基线逐行一致、测试会话全部清除 | 通过：5 个会话（3 个新建、1 个副本、1 个副产物）都已停止、移除，26 处残留文件已删，`C:\tmp` 只剩 `.claude`，`projects/C--tmp` 已删；7 行 `background` 与基线逐行一致，守护进程已自己退出 | — |
 
 总判定：**不能原样继续**——问 10 两处不符合，先改 Task 10 的 `12000` 和设计里关于 `claude rm` 的说法；其余 8 条判定通过，问 5、11 留给 Task 17。详见文末「总判定（Step 12）」。
@@ -568,3 +568,46 @@ stderr: （空）
 - 选择器（只读，第 4 遍）：`listRecentDirs` 2946 毫秒、14 个目录，`listConversations(C:\tmp)` 2890 毫秒、0 条对话，比 Task 16 的 2.6 到 2.7 秒略长。
 - 最后一行活动到回复、`turn_end` 之间，第 4 遍里是 5、5、11 秒（场景 2、3、4）。原因没有查。
 - 开发会话在 12-24 夜里中断过一次，09:11 继续；中断前后代码树没有变化（没有比 00:29 更新的文件）。
+
+## 实测（Task 17 第 11 问，2026-12-25）
+
+机器同上，CLI 2.1.358。用户在开发会话 `/exit` 之后自己走第 11 问：`npm start`，选 `E:\Rokid` 和 `2f6fce6d`（选择器里显示「状态不明」）。中继执行的第一条命令就失败了：
+
+```
+命令：claude stop 2f6fce6d
+couldn't confirm 2f6fce6d was stopped — the background service may be restarting. Try again in a moment.
+claude stop 没有成功结束（退出码 1）。请到电脑前查看
+```
+
+**原因**（用 `C:\tmp` 下的 8 个临时对话和一个隔离的配置目录测得；临时对话测完都已停止、移除，登记表和测之前一样）：
+
+1. 对话在后台因为接口出错停下来时，登记行的 `state` 是 `blocked`，进程还在，`status` 是 `idle`。
+2. 之后后台服务连同进程一起没了（重启电脑、注销、被结束），这一行就留在登记表里：`state: "blocked"`，没有 `status`。后台服务下一次启动之后，它的名单（`roster.json`）里也不再有这个会话。
+3. 后台服务在上一个会话停止 5 秒后自己退出（`daemon.log` 里是 `idle 5s with no clients — exiting`），所以中继启动时它几乎总是没在运行。
+4. 不带 `--all` 的 `claude agents --json` 列出的正是这种没有进程的 `blocked` 行；`done`、`stopped` 的行只在 `--all` 里。中继把它判成「状态不明」。
+5. 后台服务没在运行时，对这种行执行 `claude stop <短 id>` 每次都失败：退出码 1，打印上面那一句，这一行不变，重试没有用。把用户这一行原样复制到隔离的配置目录里（用原来的短 id）结果相同；换成当前版本 CLI 新建的 `blocked` 行、带不带 `--reply-on-resume` 和 `--settings` 也都相同；逐个改掉行里的字段都不起作用，只有 `state` 不是 `blocked`（改成 `done`、`stopped`）时才成功。`done`、`stopped` 的行上 `claude stop` 照常成功。
+6. 对这种行直接执行 `claude --bg --resume <完整 id>` 可以唤醒：退出码 0，打印 `backgrounded · <同一个短 id>` 和 `note: woke session <短 id> with its saved options (…)`，不产生副本。不带指令时 `status` 是 `idle`；带指令时是 `busy`，那一轮开始执行。进程起来之后 `claude stop` 又能用。
+
+12-19 的探针在 2.1.353 上量到 `claude stop` 能清掉残留登记，设计据此规定「先停掉再唤醒」。这条在 2.1.358 上对 `blocked` 行不再成立，而第 11 问要验的恰好就是这种对话。
+
+**照实测改掉的规则。** 后面没有进程的登记行（列表里有它，`status` 是空的或没有这个键）不再执行 `claude stop`，直接唤醒：放到后台时不带指令，发指令时带指令。已停止的对话和 `status` 是中继不认识的值的行照旧先停掉。唤醒输出里出现副本时照旧停掉并移除副本（`--worktree` 建的只停不移除）。设计 3.1、6.4 第 4 步、6.5 第 3 步和风险表已照此修改。
+
+**修复（Task 17 修复第 3 轮）。** 改了 `src/claude/bg-session.ts`、`test/helpers/fake-cli.ts` 和 `test/bg-session.test.ts`。查状态的结果多一个 `noWorker`：列表里有这一行，等满 3 秒 `status` 还是空的。放到后台和发指令时，这样的行不再执行 `claude stop`；已停止的对话、`status` 是中继不认识的值的行，照旧先停掉。测试用的假 CLI 照真实程序改了：行没有进程时唤醒不产生副本；对 `blocked` 的这种行 `stop` 退出码是 1，打印上面那一句。`npm run typecheck` 退出码 0，`npm test` 150 个全过（`test/bg-session.test.ts` 里换了 1 个、加了 5 个）；`test/bg-session.test.ts`（40 个）和 `test/main.test.ts`（14 个）各连跑 5 遍全过。
+
+**在真实 CLI 上验证修复（16:35 到 16:37）。** 在 `C:\tmp` 下新建临时对话，复现出同一种登记行（`state: "blocked"`，没有 `status`，后台服务没在运行），让修好的中继（回环地址、临时状态目录）去接它。命令序列取自中继的审计日志：
+
+| 时机 | 这一行 | 中继执行的命令 | 结果 |
+| --- | --- | --- | --- |
+| 启动，选这条对话 | `blocked`，没有 `status` | `--version`、`--help`、`agents --json`、`--bg --resume <完整 id>`（不带指令）、`agents --json` 两次。没有 `stop` | 打印保存的启动选项（`--settings, --model`）和 `claude attach <短 id>`；这一行有了进程，`status` 是 `idle` |
+| 眼镜发指令（后台服务又被结束，这一行重新没有 `status`） | `blocked`，没有 `status` | `agents --json` 每 0.5 秒读一轮（每轮两遍）、共 3 秒，然后 `--bg --resume <完整 id> <指令>`。没有 `stop` | 眼镜端收到 `state`（working）、活动「就绪」、回复「就绪」、`turn_end`（ok） |
+| 眼镜再发指令（进程还在） | `done`，`status: idle` | `agents --json` 两次、`stop <短 id>`、`agents --json` 两次、`--bg --resume <完整 id> <指令>` | 回复「就绪」，`turn_end`（ok） |
+
+临时对话测完都已停止、移除，登记表和测之前一样。用户自己的那条对话（`2f6fce6d`）修复之后还没有重走第 11 问。
+
+**`npm run test:live` 跑了两遍。** 第 1 遍（16:49 到 16:51）场景 5 失败，报 `turn_end 的 status 是 ok，等的是 interrupted`。审计日志里的经过：电脑上开始的数数那一轮，中继认领它 33.8 秒后才有第一条活动，那时整段文字已经写进对话记录；测试客户端随即发 `interrupt`，中继执行 `claude stop`（199 毫秒）再等对话停下，这期间记录里出现了 `turn_duration`，中继照记录报了 `turn_end`（ok）和完整的回复。也就是打断到达时这一轮已经做完，中继报的是实情；打断这条路径这一轮没有改。第 2 遍（16:58 到 16:59）第一条活动在中继认领这一轮 14 秒后出现，打断落在 `turn_duration` 之前，6 个场景全过，基线逐行一致（前后都是 8 行），场景 1 到 6 共 60.3 秒。场景 5 假定第一条活动之后这一轮还在跑；模型把整段回答写成一块文字时，这个假定只在一瞬间成立。这一处实测留到以后改。第 1 遍里中继还打印过一次 `写 state.json 失败：EPERM: operation not permitted, rename '…\state.json.tmp' -> '…\state.json'`，多半是实测当时正每 100 毫秒读一次 `state.json` 等对话的 id；中继照常运行，之后的写入成功，原因没有再查。
+
+**还留着的**：
+
+- 眼镜打断时，登记行如果是这种没有进程的 `blocked` 行，中继照旧执行 `claude stop`，眼镜上收到「claude stop 没有成功结束（退出码 1）。请到电脑前查看」。只有中继运行中后台服务被结束才会遇到，这一轮没有改（设计 6.9 记了这条限制）。
+- 测试客户端的场景 5 自己也先对列表里的行执行 `claude stop`，遇到这种行同样失败。
+- 启动时恰好有别处正在唤醒这条对话，会被当成残留登记：唤醒出副本时中继移除副本并按「在终端里打开」报错，这句提示不准确（设计 6.4 第 4 步记了这个代价）。

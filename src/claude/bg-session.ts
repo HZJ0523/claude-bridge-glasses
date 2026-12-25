@@ -29,13 +29,15 @@ export interface BgDeps {
   tailIntervalMs?: number;   // 默认 400
   settleMs?: number;         // 唤醒之后确认对话在运行列表里的窗口，默认 3000
   endGraceMs?: number;       // 查状态说一轮结束了之后，先等这么久让跟读把真正的结束报上来，默认 2000
+  emptyStatusWaitMs?: number; // 列表里有它、status 为空：最多再查这么久才回答 unknown，默认 3000（产品代码不设，测试用它缩短）
 }
-export interface StatusView { status: SessionStatus; shortId: string | null }
+// noWorker：列表里有它、status 为空或没有 status 键（没有 worker 的登记行），queryStatus 等满之后回答的 unknown 才为真；其它回答都是假
+export interface StatusView { status: SessionStatus; shortId: string | null; noWorker: boolean }
 export interface SelfCheck { ok: boolean; version: string | null; problems: string[] }
 export interface WakeInfo { shortId: string; savedOptions: string[] }
 
 // 列表里有它、status 为空：最多再查这么久，之后还空就按残留登记处理
-const EMPTY_STATUS_WAIT_MS = 3000;
+const DEFAULT_EMPTY_STATUS_WAIT_MS = 3000;
 // waitStopped 最多等这么久
 const STOP_WAIT_MS = 10_000;
 // 会话记录文件还不存在时，每隔这么久再找一次
@@ -109,7 +111,10 @@ function statusIsEmpty(rows: AgentsRow[], sessionId: string): boolean {
   return own.length > 0 && own.every((row) => row.kind === "background" && !hasStatus(row));
 }
 
-/** 查一次状态：不在列表要两次才算；status 为空最多再查 3000 毫秒，之后还空返回 unknown；读不出来隔 waitPollMs 重试一次。 */
+/**
+ * 查一次状态：不在列表要两次才算；status 为空或没有 status 键最多再查 emptyStatusWaitMs（默认 3000 毫秒），之后还空返回 unknown，noWorker 为真
+ * （没有 worker 的登记行）；其它回答 noWorker 都为假，包括 status 是不认识的值的 unknown；读不出来隔 waitPollMs 重试一次。
+ */
 export async function queryStatus(deps: BgDeps, sessionId: string): Promise<StatusView> {
   let absent = 0;
   let emptySince: number | null = null;
@@ -117,16 +122,16 @@ export async function queryStatus(deps: BgDeps, sessionId: string): Promise<Stat
     const rows = await readList(deps);
     if (!inList(rows, sessionId)) {
       absent += 1;
-      if (absent >= 2) return { status: "stopped", shortId: null };
+      if (absent >= 2) return { status: "stopped", shortId: null, noWorker: false };
     } else {
       absent = 0;
       const status = classify(rows, sessionId);
       const shortId = shortIdOf(rows, sessionId);
-      if (status !== "unknown") return { status, shortId };
-      if (!statusIsEmpty(rows, sessionId)) return { status, shortId }; // 不是空，是不认识的值：不用等
+      if (status !== "unknown") return { status, shortId, noWorker: false };
+      if (!statusIsEmpty(rows, sessionId)) return { status, shortId, noWorker: false }; // 不是空，是不认识的值：不用等
       const now = clock(deps);
       if (emptySince === null) emptySince = now;
-      if (now - emptySince >= EMPTY_STATUS_WAIT_MS) return { status, shortId };
+      if (now - emptySince >= (deps.emptyStatusWaitMs ?? DEFAULT_EMPTY_STATUS_WAIT_MS)) return { status, shortId, noWorker: true };
     }
     await pause(deps, waitPollMs(deps));
   }
@@ -231,8 +236,9 @@ function otherSessionMessage(printedId: string, remove: boolean): string {
 
 /**
  * 设计 6.4 第 4 步：把选中的已有对话放到后台。只查一次列表（不在列表才按两次才算再查一次）：
- * taken 抛 session_unavailable；busy、idle、waiting 什么都不执行；unknown、stopped 有短 id 就先停掉，再 --bg --resume <完整 id>（不带指令、不带选项），
- * 然后核对输出和运行列表。失败抛 SessionError。
+ * taken 抛 session_unavailable；busy、idle、waiting 什么都不执行；stopped、以及 status 是不认识的值的 unknown，有短 id 就先停掉；
+ * 列表里有它但 status 为空或没有 status 键（没有 worker 的登记行）不停：claude stop 对它每次都失败（2026-12-25 实测），直接唤醒；
+ * 然后都 --bg --resume <完整 id>（不带指令、不带选项），再核对输出和运行列表（唤醒时复制了副本就是安全网）。失败抛 SessionError。
  */
 export async function putInBackground(deps: BgDeps, sessionId: string): Promise<WakeInfo> {
   let rows = await readList(deps);
@@ -249,7 +255,7 @@ export async function putInBackground(deps: BgDeps, sessionId: string): Promise<
   }
   let known = shortIdOf(rows, sessionId);
   if (known === null) known = shortIdOf(await readList(deps, ["agents", "--json", "--all"]), sessionId); // 已停止的对话：短 id 到 --all 里找
-  if (known !== null) await stopSession(deps, known, sessionId);
+  if (known !== null && !statusIsEmpty(rows, sessionId)) await stopSession(deps, known, sessionId); // 没有 worker 的登记行不停：直接唤醒
   const check = inspectWake(await exec(deps, ["--bg", "--resume", sessionId]), { sessionId, shortId: known });
   const remove = !check.savedOptions.includes("--worktree"); // --worktree 建的：rm 会删掉工作树，只停不移除
   switch (check.kind) {
@@ -439,8 +445,8 @@ export class BgSession implements ClaudeSession {
         }
         if (view.status === "busy") throw new SessionError("busy", BUSY_MESSAGE);
         answering = view.status === "waiting";
-        // 第 3 步：还在运行列表里（idle、waiting、残留登记）就先停掉；已停止时跳过
-        if (view.status !== "stopped") {
+        // 第 3 步：还在运行列表里（idle、waiting、残留登记）就先停掉；已停止时跳过。没有 worker 的登记行（noWorker）也不停：claude stop 对它每次都失败，指令直接唤醒它
+        if (view.status !== "stopped" && !view.noWorker) {
           const shortId = view.shortId ?? this.machine.shortId;
           if (shortId === null) throw new SessionError("session_unavailable", NO_ROW_SHORT_ID_MESSAGE);
           await stopSession(this.deps, shortId, id);
