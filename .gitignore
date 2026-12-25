@@ -1,0 +1,4 @@
+node_modules/
+.claude-bridge/
+glasses/**/config.js
+bridge.config.json
